@@ -21,6 +21,9 @@ contract ConsensusValidatorEntrypoint is
   /// @custom:storage-location mitosis.storage.ConsensusValidatorEntrypoint
   struct Storage {
     mapping(address caller => bool) isPermittedCaller;
+    /// @dev Set to true when a V2 Summit onboarding bundle has been emitted for a valAddr.
+    ///      Immutable after first write — prevents conflicting re-registration.
+    mapping(address valAddr => bool) summitOnboardingBound;
   }
 
   modifier onlyPermittedCaller() {
@@ -83,6 +86,10 @@ contract ConsensusValidatorEntrypoint is
     return _getStorage().isPermittedCaller[caller];
   }
 
+  function isSummitOnboardingBound(address valAddr) external view returns (bool) {
+    return _getStorage().summitOnboardingBound[valAddr];
+  }
+
   // ============================ NOTE: MUTATIVE FUNCTIONS ============================ //
 
   function registerValidator(address valAddr, bytes calldata pubKey, address initialCollateralOwner)
@@ -139,6 +146,28 @@ contract ConsensusValidatorEntrypoint is
 
   function updateExtraVotingPower(address valAddr, uint256 extraVotingPower) external onlyPermittedCaller {
     emit MsgUpdateExtraVotingPower(valAddr, extraVotingPower);
+  }
+
+  function registerValidatorV2(
+    address valAddr,
+    bytes32 nodeKey,
+    bytes calldata blsKey,
+    address initialCollateralOwner
+  ) external payable onlyPermittedCaller {
+    require(initialCollateralOwner != address(0), StdError.ZeroAddress('initialCollateralOwner'));
+    require(nodeKey != bytes32(0), StdError.InvalidParameter('nodeKey'));
+    require(blsKey.length == 48, StdError.InvalidParameter('blsKey'));
+    require(msg.value > 0, StdError.InvalidParameter('msg.value'));
+    require(msg.value % 1 gwei == 0, StdError.InvalidParameter('msg.value'));
+
+    Storage storage $ = _getStorage();
+    require(!$.summitOnboardingBound[valAddr], IConsensusValidatorEntrypoint__SummitOnboardingAlreadyBound());
+
+    $.summitOnboardingBound[valAddr] = true;
+
+    emit MsgRegisterValidatorV2(valAddr, nodeKey, blsKey, initialCollateralOwner, msg.value / 1 gwei);
+
+    payable(address(0)).transfer(msg.value);
   }
 
   // ============================ NOTE: OWNABLE FUNCTIONS ============================ //

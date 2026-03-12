@@ -103,6 +103,8 @@ contract ValidatorManagerTest is Toolkit {
 
     uint256 validatorCount = manager.validatorCount();
     bytes memory compPubKey = val.pubKey.compressPubkey();
+    // Versioned pubKey: 0x00 || secp33 (34 bytes)
+    bytes memory versionedPubKey = abi.encodePacked(bytes1(0x00), compPubKey);
 
     entrypoint.setCall(IConsensusValidatorEntrypoint.registerValidator.selector);
     entrypoint.setRet(
@@ -111,7 +113,7 @@ contract ValidatorManagerTest is Toolkit {
 
     vm.prank(val.addr);
     manager.createValidator{ value: amount + fee }(
-      compPubKey,
+      versionedPubKey,
       IValidatorManager.CreateValidatorRequest({
         operator: val.addr,
         rewardManager: val.addr,
@@ -120,6 +122,7 @@ contract ValidatorManagerTest is Toolkit {
       })
     );
 
+    // Entrypoint must receive the bare secp pubKey (no version byte)
     entrypoint.assertLastCall(
       abi.encodeCall(IConsensusValidatorEntrypoint.registerValidator, (val.addr, compPubKey, val.addr)), amount
     );
@@ -591,6 +594,224 @@ contract ValidatorManagerTest is Toolkit {
     pubKey.verifyUncmpPubkeyWithAddress(addr);
 
     return ValidatorKey({ addr: addr, privKey: privKey, pubKey: pubKey });
+  }
+
+  // ============================= createValidator — versioned pubKey ============================= //
+
+  bytes32 constant SUMMIT_NODE_KEY = bytes32(uint256(0xDEADBEEF));
+
+  function _makeSummitBLSKey() internal pure returns (bytes memory) {
+    bytes memory blsKey = new bytes(48);
+    for (uint256 i = 0; i < 48; i++) {
+      blsKey[i] = bytes1(uint8(i + 1));
+    }
+    return blsKey;
+  }
+
+  /// @dev Build a versioned 0x01 Summit pubKey payload: 0x01 || nodeKey32 || blsKey48
+  function _makeSummitPubKey(bytes32 nodeKey, bytes memory blsKey) internal pure returns (bytes memory) {
+    return abi.encodePacked(bytes1(0x01), nodeKey, blsKey);
+  }
+
+  // ---- 0x01 happy path ----
+
+  function test_createValidator_summitPath(string memory name)
+    public
+    returns (ValidatorKey memory)
+  {
+    ValidatorKey memory val = _makePubKey(name);
+    bytes memory blsKey = _makeSummitBLSKey();
+    bytes memory summitPubKey = _makeSummitPubKey(SUMMIT_NODE_KEY, blsKey);
+
+    uint256 fee = manager.fee();
+    uint256 amount = 1000 ether;
+    vm.deal(val.addr, amount + fee);
+
+    bytes memory metadata = _buildMetadata(name, 'test-val-summit', 'summit-enabled validator');
+
+    // Set up entrypoint mock for registerValidatorV2
+    entrypoint.setCall(IConsensusValidatorEntrypoint.registerValidatorV2.selector);
+    entrypoint.setRet(
+      abi.encodeCall(
+        IConsensusValidatorEntrypoint.registerValidatorV2, (val.addr, SUMMIT_NODE_KEY, blsKey, val.addr)
+      ),
+      false,
+      ''
+    );
+
+    uint256 validatorCount = manager.validatorCount();
+
+    vm.prank(val.addr);
+    manager.createValidator{ value: amount + fee }(
+      summitPubKey,
+      IValidatorManager.CreateValidatorRequest({
+        operator: val.addr,
+        rewardManager: val.addr,
+        commissionRate: 100,
+        metadata: metadata
+      })
+    );
+
+    // Entrypoint must be called with V2 selector and the extracted nodeKey/blsKey
+    entrypoint.assertLastCall(
+      abi.encodeCall(
+        IConsensusValidatorEntrypoint.registerValidatorV2, (val.addr, SUMMIT_NODE_KEY, blsKey, val.addr)
+      ),
+      amount
+    );
+
+    assertEq(manager.validatorCount(), validatorCount + 1);
+    assertEq(manager.validatorAt(validatorCount + 1), val.addr);
+    assertTrue(manager.isValidator(val.addr));
+    assertTrue(manager.isPermittedCollateralOwner(val.addr, val.addr));
+
+    IValidatorManager.ValidatorInfoResponse memory info = manager.validatorInfo(val.addr);
+    assertEq(info.valAddr, val.addr);
+    assertEq(info.operator, val.addr);
+    assertEq(info.commissionRate, 100);
+
+    return val;
+  }
+
+  // ---- 0x01 input validation ----
+
+  function test_createValidator_summitPath_revert_zeroNodeKey() public {
+    ValidatorKey memory val = _makePubKey('summit-zero-node');
+    bytes memory blsKey = _makeSummitBLSKey();
+    bytes memory summitPubKey = _makeSummitPubKey(bytes32(0), blsKey);
+
+    uint256 fee = manager.fee();
+    uint256 amount = 1000 ether;
+    vm.deal(val.addr, amount + fee);
+
+    vm.prank(val.addr);
+    vm.expectRevert(_errInvalidParameter('nodeKey'));
+    manager.createValidator{ value: amount + fee }(
+      summitPubKey,
+      IValidatorManager.CreateValidatorRequest({
+        operator: val.addr,
+        rewardManager: val.addr,
+        commissionRate: 100,
+        metadata: bytes('')
+      })
+    );
+  }
+
+  function test_createValidator_summitPath_revert_shortPayload() public {
+    ValidatorKey memory val = _makePubKey('summit-short');
+    // 0x01 path requires exactly 81 bytes; pass 80 bytes
+    bytes memory shortPayload = new bytes(80);
+    shortPayload[0] = 0x01;
+
+    uint256 fee = manager.fee();
+    uint256 amount = 1000 ether;
+    vm.deal(val.addr, amount + fee);
+
+    vm.prank(val.addr);
+    vm.expectRevert(_errInvalidParameter('pubKey'));
+    manager.createValidator{ value: amount + fee }(
+      shortPayload,
+      IValidatorManager.CreateValidatorRequest({
+        operator: val.addr,
+        rewardManager: val.addr,
+        commissionRate: 100,
+        metadata: bytes('')
+      })
+    );
+  }
+
+  function test_createValidator_summitPath_revert_longPayload() public {
+    ValidatorKey memory val = _makePubKey('summit-long');
+    // 0x01 path requires exactly 81 bytes; pass 82 bytes
+    bytes memory longPayload = new bytes(82);
+    longPayload[0] = 0x01;
+
+    uint256 fee = manager.fee();
+    uint256 amount = 1000 ether;
+    vm.deal(val.addr, amount + fee);
+
+    vm.prank(val.addr);
+    vm.expectRevert(_errInvalidParameter('pubKey'));
+    manager.createValidator{ value: amount + fee }(
+      longPayload,
+      IValidatorManager.CreateValidatorRequest({
+        operator: val.addr,
+        rewardManager: val.addr,
+        commissionRate: 100,
+        metadata: bytes('')
+      })
+    );
+  }
+
+  // ---- 0x00 input validation ----
+
+  function test_createValidator_legacyPath_revert_shortPayload() public {
+    ValidatorKey memory val = _makePubKey('legacy-short');
+    // 0x00 path requires exactly 34 bytes; pass 33
+    bytes memory shortPayload = new bytes(33);
+    shortPayload[0] = 0x00;
+
+    uint256 fee = manager.fee();
+    uint256 amount = 1000 ether;
+    vm.deal(val.addr, amount + fee);
+
+    vm.prank(val.addr);
+    vm.expectRevert(_errInvalidParameter('pubKey'));
+    manager.createValidator{ value: amount + fee }(
+      shortPayload,
+      IValidatorManager.CreateValidatorRequest({
+        operator: val.addr,
+        rewardManager: val.addr,
+        commissionRate: 100,
+        metadata: bytes('')
+      })
+    );
+  }
+
+  // ---- unknown version rejection ----
+
+  function test_createValidator_revert_unknownVersion() public {
+    ValidatorKey memory val = _makePubKey('unknown-version');
+
+    uint256 fee = manager.fee();
+    uint256 amount = 1000 ether;
+    vm.deal(val.addr, amount + fee);
+
+    // version 0x02 is unknown (even though it's a valid secp prefix, bare secp is no longer accepted)
+    bytes memory badPayload = new bytes(34);
+    badPayload[0] = 0x02;
+
+    vm.prank(val.addr);
+    vm.expectRevert(_errInvalidParameter('pubKey'));
+    manager.createValidator{ value: amount + fee }(
+      badPayload,
+      IValidatorManager.CreateValidatorRequest({
+        operator: val.addr,
+        rewardManager: val.addr,
+        commissionRate: 100,
+        metadata: bytes('')
+      })
+    );
+  }
+
+  function test_createValidator_revert_emptyPubKey() public {
+    ValidatorKey memory val = _makePubKey('empty-pub');
+
+    uint256 fee = manager.fee();
+    uint256 amount = 1000 ether;
+    vm.deal(val.addr, amount + fee);
+
+    vm.prank(val.addr);
+    vm.expectRevert(_errInvalidParameter('pubKey'));
+    manager.createValidator{ value: amount + fee }(
+      bytes(''),
+      IValidatorManager.CreateValidatorRequest({
+        operator: val.addr,
+        rewardManager: val.addr,
+        commissionRate: 100,
+        metadata: bytes('')
+      })
+    );
   }
 
   function _buildMetadata(string memory name, string memory moniker, string memory description)

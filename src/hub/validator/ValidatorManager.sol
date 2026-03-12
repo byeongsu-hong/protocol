@@ -166,9 +166,18 @@ contract ValidatorManager is
 
   /// @inheritdoc IValidatorManager
   function validatorPubKeyToAddress(bytes calldata pubKey) external pure returns (address) {
-    bytes memory uncmpPubKey = pubKey.uncompressPubkey();
-    uncmpPubKey.verifyUncmpPubkey();
-    return uncmpPubKey.deriveAddressFromUncmpPubkey();
+    require(pubKey.length > 0, StdError.InvalidParameter('pubKey'));
+    uint8 version = uint8(pubKey[0]);
+    if (version == 0x00) {
+      // Versioned legacy secp256k1 path: strip version byte and derive address
+      require(pubKey.length == 34, StdError.InvalidParameter('pubKey'));
+      bytes calldata secp = pubKey[1:34];
+      bytes memory uncmpPubKey = secp.uncompressPubkey();
+      uncmpPubKey.verifyUncmpPubkey();
+      return uncmpPubKey.deriveAddressFromUncmpPubkey();
+    }
+    // Version 0x01 (Summit path) has no secp-derived address; all other versions are invalid.
+    revert StdError.InvalidParameter('pubKey');
   }
 
   /// @inheritdoc IValidatorManager
@@ -221,19 +230,40 @@ contract ValidatorManager is
     require(pubKey.length > 0, StdError.InvalidParameter('pubKey'));
 
     address valAddr = _msgSender();
-
-    // verify the pubKey is valid and corresponds to the caller
-    pubKey.verifyCmpPubkeyWithAddress(valAddr);
-
     StorageV1 storage $ = _getStorageV1();
-
     uint256 netMsgValue = _burnFee($);
-    Validator storage validator = _createValidator($, valAddr, pubKey, netMsgValue, request);
 
-    // operator becomes an initial collateral owner
-    _setPermittedCollateralOwner(validator, request.operator, true);
+    uint8 version = uint8(pubKey[0]);
 
-    _entrypoint.registerValidator{ value: netMsgValue }(valAddr, pubKey, request.operator);
+    if (version == 0x00) {
+      // Legacy secp256k1 path: pubKey = 0x00 || secp33 (34 bytes total)
+      require(pubKey.length == 34, StdError.InvalidParameter('pubKey'));
+      bytes calldata secp = pubKey[1:34];
+      secp.verifyCmpPubkeyWithAddress(valAddr);
+
+      Validator storage validator = _createValidator($, valAddr, pubKey, netMsgValue, request);
+      _setPermittedCollateralOwner(validator, request.operator, true);
+
+      _entrypoint.registerValidator{ value: netMsgValue }(valAddr, secp, request.operator);
+    } else if (version == 0x01) {
+      // Summit onboarding path: pubKey = 0x01 || nodeKey32 || blsKey48 (81 bytes total)
+      require(pubKey.length == 81, StdError.InvalidParameter('pubKey'));
+      bytes32 nodeKey;
+      assembly {
+        // extract 32 bytes starting at pubKey[1] from calldata
+        calldatacopy(0x00, add(pubKey.offset, 1), 32)
+        nodeKey := mload(0x00)
+      }
+      require(nodeKey != bytes32(0), StdError.InvalidParameter('nodeKey'));
+      bytes calldata blsKey = pubKey[33:81];
+
+      Validator storage validator = _createValidator($, valAddr, pubKey, netMsgValue, request);
+      _setPermittedCollateralOwner(validator, request.operator, true);
+
+      _entrypoint.registerValidatorV2{ value: netMsgValue }(valAddr, nodeKey, blsKey, request.operator);
+    } else {
+      revert StdError.InvalidParameter('pubKey');
+    }
   }
 
   /// @inheritdoc IValidatorManager

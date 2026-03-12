@@ -118,6 +118,9 @@ interface IValidatorManager {
   function fee() external view returns (uint256);
   function globalValidatorConfig() external view returns (GlobalValidatorConfigResponse memory);
 
+  /// @notice Derive a validator address from a versioned validator payload.
+  /// @dev Supports only the legacy `0x00 || secp33` branch (34 bytes total).
+  ///      Summit onboarding payloads (`0x01 || nodeKey32 || blsKey48`) and unknown versions revert.
   function validatorPubKeyToAddress(bytes calldata pubKey) external pure returns (address);
 
   function validatorCount() external view returns (uint256);
@@ -134,7 +137,17 @@ interface IValidatorManager {
   // ========== VALIDATOR ACTIONS ========== //
 
   // validator actions
-  /// @param pubKey The compressed 33-byte secp256k1 public key of the valAddr.
+  /// @notice Register a new validator using a versioned pubKey payload.
+  /// @dev The first byte of pubKey is a version discriminator:
+  ///      - 0x00 (legacy secp path): pubKey = 0x00 || secp33bytes (34 bytes total).
+  ///        secp33bytes must be a compressed secp256k1 public key that derives to msg.sender.
+  ///        Calls registerValidator on the entrypoint, which emits MsgRegisterValidator
+  ///        with the bare secp33bytes payload (without the 0x00 version byte).
+  ///      - 0x01 (Summit onboarding path): pubKey = 0x01 || nodeKey32 || blsKey48 (81 bytes total).
+  ///        nodeKey32 is the Summit Ed25519 node public key (non-zero).
+  ///        blsKey48 is the Summit BLS consensus key.
+  ///        Calls registerValidatorV2 on the entrypoint and emits MsgRegisterValidatorV2.
+  ///      - Any other version byte: reverts with InvalidParameter('pubKey').
   function createValidator(bytes calldata pubKey, CreateValidatorRequest calldata request) external payable;
   function unjailValidator(address valAddr) external payable;
 
